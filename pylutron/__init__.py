@@ -7,16 +7,17 @@ for enumerating and controlling the loads are supported.
 __author__ = "Dima Zavin"
 __copyright__ = "Copyright 2016, Dima Zavin"
 
+from datetime import timedelta
 from enum import Enum
 import logging
 import socket
-import telnetlib
 import threading
 import time
 import string
 import io
 import parse
 
+from pylutron._telnetlib import telnetlib
 from typing import Any, Callable, Dict, Type
 
 _LOGGER = logging.getLogger(__name__)
@@ -387,7 +388,7 @@ class LutronConnection(threading.Thread):
         _LOGGER.debug("Sending Command: %s -> %s" % (cmd, cooked_cmd))
         self._telnet.write(cooked_cmd.encode('ascii') + b'\r\n')
     except _EXPECTED_NETWORK_EXCEPTIONS:
-      _LOGGER.exception(f"Error sending {cmd}")
+      _LOGGER.exception("Error sending {}".format(cmd))
       self._disconnect_locked()
 
   def send(self, cmd):
@@ -531,6 +532,7 @@ class LutronXmlDbParser(object):
     self._lutron = lutron
     self._xml_db_str = xml_db_str
     self.areas = []
+    self._occupancy_groups = {}
     self.project_name = None
 
   def __str__(self):
@@ -651,12 +653,29 @@ class QSXmlDbParser(LutronXmlDbParser):
     #     <Areas ...>
     #       <Area ...>
 
+    # The GUID is unique to the repeater and is useful for constructing unique
+    # identifiers that won't change over time.
+    self._lutron.set_guid(root.find('GUID').text)
+
+    # Parse Occupancy Groups
+    # OccupancyGroups are referenced by entities in the rest of the XML.  The
+    # current structure of the code expects to go from areas -> devices ->
+    # other assets and attributes.  Here we index the groups to be bound to
+    # Areas later.
+    groups = root.find('OccupancyGroups')
+    for group_xml in groups.iter('OccupancyGroup'):
+      group = self._parse_occupancy_group(group_xml)
+      if group.group_number:
+        self._occupancy_groups[group.group_number] = group
+      else:
+        _LOGGER.warning("Occupancy Group has no number.  XML: %s", group_xml)
+
     # First area is useless, it's the top-level project area that defines the
     # "house". It contains the real nested Areas tree, which is the one we want.
     top_area = root.find('Areas').find('Area')
     self.project_name = top_area.get('Name')
     areas = top_area.find('Areas')
-    for area_xml in areas.getiterator('Area'):
+    for area_xml in areas.iter('Area'):
       area = self._parse_area(area_xml)
       self.areas.append(area)
     return True
@@ -664,10 +683,15 @@ class QSXmlDbParser(LutronXmlDbParser):
   def _parse_area(self, area_xml):
     """Parses an Area tag, which is effectively a room, depending on how the
     Lutron controller programming was done."""
+    occupancy_group_id = area_xml.get('OccupancyGroupAssignedToID')
+    occupancy_group = self._occupancy_groups.get(occupancy_group_id)
+    area_name = area_xml.get('Name')
+    if not occupancy_group:
+      _LOGGER.warning("Occupancy Group not found for Area: %s; ID: %s", area_name, occupancy_group_id)
     area = Area(self._lutron,
-                name=area_xml.get('Name'),
+                name=area_name,
                 integration_id=int(area_xml.get('IntegrationID')),
-                occupancy_group_id=area_xml.get('OccupancyGroupAssignedToID'))
+                occupancy_group=occupancy_group)
     for output_xml in area_xml.find('Outputs'):
       output = self._parse_output(output_xml)
       area.add_output(output)
@@ -687,11 +711,15 @@ class QSXmlDbParser(LutronXmlDbParser):
         if device_xml.get('DeviceType') in (
             'HWI_SEETOUCH_KEYPAD',
             'SEETOUCH_KEYPAD',
+            'INTERNATIONAL_SEETOUCH_KEYPAD'
             'SEETOUCH_TABLETOP_KEYPAD',
             'PICO_KEYPAD',
             'HYBRID_SEETOUCH_KEYPAD',
             'MAIN_REPEATER',
-            'HOMEOWNER_KEYPAD'):
+            'HOMEOWNER_KEYPAD',
+            'PALLADIOM_KEYPAD',
+            'HWI_SLIM',
+            'GRAFIK_T_HYBRID_KEYPAD'):
           keypad = self._parse_keypad(device_xml, device_group)
           area.add_keypad(keypad)
         elif device_xml.get('DeviceType') == 'MOTION_SENSOR':
@@ -703,12 +731,17 @@ class QSXmlDbParser(LutronXmlDbParser):
   def _parse_output(self, output_xml):
     """Parses an output, which is generally a switch controlling a set of
     lights/outlets, etc."""
-    output = Output(self._lutron,
-                    name=output_xml.get('Name'),
-                    watts=int(output_xml.get('Wattage')),
-                    output_type=output_xml.get('OutputType'),
-                    integration_id=int(output_xml.get('IntegrationID')))
-    return output
+    output_type = output_xml.get('OutputType')
+    kwargs = {
+      'name': output_xml.get('Name'),
+      'watts': int(output_xml.get('Wattage')),
+      'output_type': output_type,
+      'integration_id': int(output_xml.get('IntegrationID')),
+      'uuid': output_xml.get('UUID')
+    }
+    if output_type in ('SYSTEM_SHADE', 'MOTOR'):
+      return Shade(self._lutron, **kwargs)
+    return Output(self._lutron, **kwargs)
 
   def _parse_keypad(self, keypad_xml, device_group):
     """Parses a keypad device (the Visor receiver is technically a keypad too)."""
@@ -716,7 +749,8 @@ class QSXmlDbParser(LutronXmlDbParser):
                     name=keypad_xml.get('Name'),
                     keypad_type=keypad_xml.get('DeviceType'),
                     location=device_group.get('Name'),
-                    integration_id=int(keypad_xml.get('IntegrationID')))
+                    integration_id=int(keypad_xml.get('IntegrationID')),
+                    uuid=keypad_xml.get('UUID'))
     components = keypad_xml.find('Components')
     if components is None:
       return keypad
@@ -739,7 +773,7 @@ class QSXmlDbParser(LutronXmlDbParser):
     button_type = button_xml.get('ButtonType')
     direction = button_xml.get('Direction')
     # Hybrid keypads have dimmer buttons which have no engravings.
-    if button_type == 'SingleSceneRaiseLower':
+    if button_type == 'SingleSceneRaiseLower' or button_type == 'MasterRaiseLower':
       name = 'Dimmer ' + direction
     if not name:
       name = "Unknown Button"
@@ -747,7 +781,8 @@ class QSXmlDbParser(LutronXmlDbParser):
                     name=name,
                     num=int(component_xml.get('ComponentNumber')),
                     button_type=button_type,
-                    direction=direction)
+                    direction=direction,
+                    uuid=button_xml.get('UUID'))
     return button
 
   def _parse_led(self, keypad, component_xml):
@@ -760,7 +795,8 @@ class QSXmlDbParser(LutronXmlDbParser):
     led = Led(self._lutron, keypad,
               name=('LED %d' % led_num),
               led_num=led_num,
-              component_num=component_num)
+              component_num=component_num,
+              uuid=component_xml.find('LED').get('UUID'))
     return led
 
   def _parse_motion_sensor(self, sensor_xml):
@@ -773,8 +809,22 @@ class QSXmlDbParser(LutronXmlDbParser):
     """
     return MotionSensor(self._lutron,
                         name=sensor_xml.get('Name'),
-                        integration_id=int(sensor_xml.get('IntegrationID')))
+                        integration_id=int(sensor_xml.get('IntegrationID')),
+                        uuid=sensor_xml.get('UUID'))
 
+<<<<<<< HEAD
+=======
+  def _parse_occupancy_group(self, group_xml):
+    """Parses an Occupancy Group object.
+
+    These are defined outside of the areas in the XML.  Areas refer to these
+    objects by ID.
+    """
+    return OccupancyGroup(self._lutron,
+                          group_number=group_xml.get('OccupancyGroupNumber'),
+                          uuid=group_xml.get('UUID'))
+
+>>>>>>> master
 class Lutron(object):
   """Main Lutron Controller class.
 
@@ -800,16 +850,12 @@ class Lutron(object):
     self._legacy_subscribers = {}
     self._areas = []
     self._processor_type = processor_type
+    self._guid = None
 
   @property
   def areas(self):
     """Return the areas that were discovered for this Lutron controller."""
     return self._areas
-
-  @property
-  def name(self):
-    """Return the name of the project running on this Lutron controller."""
-    return self._name
 
   def id_to_obj(self, obj_id, cmd_type=None):
       return self._conn.processor.obj(obj_id, cmd_type)
@@ -821,6 +867,18 @@ class Lutron(object):
   @property
   def connected(self):
       return self._conn._connected
+
+  def set_guid(self, guid):
+    self._guid = guid
+
+  @property
+  def guid(self):
+    return self._guid
+
+  @property
+  def name(self):
+    """Return the name of the project running on this Lutron controller."""
+    return self._name
 
   def subscribe(self, obj, handler):
     """Subscribes to status updates of the requested object.
@@ -883,7 +941,7 @@ class Lutron(object):
   def send(self, op, cmd, integration_id, *args):
     """Formats and sends the requested command to the Lutron controller."""
     out_cmd = ",".join(
-        (cmd, integration_id) + tuple((str(x) for x in args)))
+        (cmd, str(integration_id)) + tuple((str(x) for x in args if x is not None)))
     self._conn.send(op + out_cmd)
 
   def load_xml_db(self, cache_path=None):
@@ -1047,12 +1105,13 @@ class LutronEntity(object):
   """Base class for all the Lutron objects we'd like to manage. Just holds basic
   common info we'd rather not manage repeatedly."""
 
-  def __init__(self, lutron, name, address=None):
+  def __init__(self, lutron, name, uuid, address=None):
     """Initializes the base class with common, basic data."""
     self._lutron = lutron
     self._name = name
     self._subscribers = []
-    self._address=address
+    self._uuid = uuid
+    self._address = address
 
   @property
   def name(self):
@@ -1064,12 +1123,21 @@ class LutronEntity(object):
     """Returns the address of the object. Addresses exist in legacy HWI"""
     return self._address
 
+  @property
+  def uuid(self):
+    return self._uuid
+
+  @property
+  def legacy_uuid(self):
+    """Return a synthesized uuid."""
+    return None
+
   def _dispatch_event(self, event: LutronEvent, params: Dict):
     """Dispatches the specified event to all the subscribers."""
     for handler, context in self._subscribers:
       handler(self, context, event, params)
 
-  def subscribe(self, handler: LutronEventHandler, context):
+  def subscribe(self, handler: LutronEventHandler, context) -> Callable[[], None]:
     """Subscribes to events from this entity.
 
     handler: A callable object that takes the following arguments (in order)
@@ -1079,8 +1147,10 @@ class LutronEntity(object):
              params: a dict of event-specific parameters
 
     context: User-supplied, opaque object that will be passed to handler.
+    Returns: A callable that can be used to unsubscribe from the event.
     """
     self._subscribers.append((handler, context))
+    return lambda: self._subscribers.remove((handler, context))
 
   def handle_update(self, args):
     """The handle_update callback is invoked when an event is received
@@ -1098,6 +1168,7 @@ class Output(LutronEntity):
   switched/dimmed load, e.g. light fixture, outlet, etc."""
   _CMD_TYPE = 'OUTPUT'
   _ACTION_ZONE_LEVEL = 1
+  _ACTION_ZONE_FLASH = 5
 
   class Event(LutronEvent):
     """Output events that can be generated.
@@ -1108,9 +1179,9 @@ class Output(LutronEntity):
     """
     LEVEL_CHANGED = 1
 
-  def __init__(self, lutron, name, watts, output_type, integration_id, address=None):
+  def __init__(self, lutron, name, watts, output_type, integration_id, uuid, address=None):
     """Initializes the Output."""
-    super(Output, self).__init__(lutron, name, address), 
+    super(Output, self).__init__(lutron, name, uuid, address)
     self._watts = watts
     self._output_type = output_type
     # set the level to something invalid to allow a just started system to send a command which
@@ -1137,6 +1208,10 @@ class Output(LutronEntity):
   def id(self):
     """The integration id"""
     return self._integration_id
+
+  @property
+  def legacy_uuid(self):
+    return '%d-0' % self.id
 
   def handle_update(self, args):
     """Handles an event update for this object, e.g. dimmer level change."""
@@ -1172,14 +1247,30 @@ class Output(LutronEntity):
   @level.setter
   def level(self, new_level):
     """Sets the new output level."""
+    self.set_level(new_level)
+
+  @staticmethod
+  def _fade_time(seconds):
+    if seconds is None:
+      return None
+    return str(timedelta(seconds=seconds))
+
+  def set_level(self, new_level, fade_time_seconds=None):
+    """Sets the new output level."""
     if self._level == new_level:
       return
     self._lutron.send(Lutron.OP_EXECUTE, Output._CMD_TYPE, self._integration_id,
-        Output._ACTION_ZONE_LEVEL, "%.2f" % new_level)
+        Output._ACTION_ZONE_LEVEL, "%.2f" % new_level, self._fade_time(fade_time_seconds))
     self._level = new_level
 
-## At some later date, we may want to also specify fade and delay times
-#  def set_level(self, new_level, fade_time, delay):
+  def flash(self, fade_time_seconds=None):
+    """Flashes the zone until a new level is set."""
+    self._lutron.send(Lutron.OP_EXECUTE, Output._CMD_TYPE, self._integration_id,
+        Output._ACTION_ZONE_FLASH, self._fade_time(fade_time_seconds))
+
+
+## At some later date, we may want to also specify delay times
+#  def set_level(self, new_level, fade_time_seconds, delay):
 #    self._lutron.send(Lutron.OP_EXECUTE, Output._CMD_TYPE,
 #        Output._ACTION_ZONE_LEVEL, new_level, fade_time, delay)
 
@@ -1197,15 +1288,37 @@ class Output(LutronEntity):
   @property
   def is_dimmable(self):
     """Returns a boolean of whether or not the output is dimmable."""
-    return self.type != 'NON_DIM' and not self.type.startswith('CCO_')
+    return self.type not in ('NON_DIM', 'NON_DIM_INC', 'NON_DIM_ELV', 'EXHAUST_FAN_TYPE', 'RELAY_LIGHTING', 'SWITCHED_MOTOR') and not self.type.startswith('CCO_')
+
+
+class Shade(Output):
+  """This is the output entity for shades in Lutron universe."""
+  _ACTION_RAISE = 2
+  _ACTION_LOWER = 3
+  _ACTION_STOP = 4
+
+  def start_raise(self):
+    """Starts raising the shade."""
+    self._lutron.send(Lutron.OP_EXECUTE, Output._CMD_TYPE, self._integration_id,
+        Shade._ACTION_RAISE)
+
+  def start_lower(self):
+    """Starts lowering the shade."""
+    self._lutron.send(Lutron.OP_EXECUTE, Output._CMD_TYPE, self._integration_id,
+        Shade._ACTION_LOWER)
+
+  def stop(self):
+    """Starts raising the shade."""
+    self._lutron.send(Lutron.OP_EXECUTE, Output._CMD_TYPE, self._integration_id,
+        Shade._ACTION_STOP)
 
 
 class KeypadComponent(LutronEntity):
   """Base class for a keypad component such as a button, or an LED."""
 
-  def __init__(self, lutron, keypad, name, num, component_num):
+  def __init__(self, lutron, keypad, name, num, component_num, uuid):
     """Initializes the base keypad component class."""
-    super(KeypadComponent, self).__init__(lutron, name)
+    super(KeypadComponent, self).__init__(lutron, name, uuid)
     self._keypad = keypad
     self._num = num
     self._component_num = component_num
@@ -1223,6 +1336,10 @@ class KeypadComponent(LutronEntity):
     is only used for interfacing with the controller."""
     return self._component_num
 
+  @property
+  def legacy_uuid(self):
+    return '%d-%d' % (self._keypad.id, self._component_num)
+
   def handle_update(self, action, params):
     """Handle the specified action on this component."""
     _LOGGER.debug('Keypad: "%s" Handling "%s" Action: %s Params: %s"' % (
@@ -1235,6 +1352,7 @@ class Button(KeypadComponent):
   events for (button presses)."""
   _ACTION_PRESS = 3
   _ACTION_RELEASE = 4
+  _ACTION_DOUBLE_CLICK = 6
 
   class Event(LutronEvent):
     """Button events that can be generated.
@@ -1245,13 +1363,18 @@ class Button(KeypadComponent):
     RELEASED: The button has been released. Not all buttons
               generate this event.
         Params: None
+
+    DOUBLE_CLICKED: The button was double-clicked. Not all buttons
+              generate this event.
+        Params: None
     """
     PRESSED = 1
     RELEASED = 2
+    DOUBLE_CLICKED = 3
 
-  def __init__(self, lutron, keypad, name, num, button_type, direction):
+  def __init__(self, lutron, keypad, name, num, button_type, direction, uuid):
     """Initializes the Button class."""
-    super(Button, self).__init__(lutron, keypad, name, num, num)
+    super(Button, self).__init__(lutron, keypad, name, num, num, uuid)
     self._button_type = button_type
     self._direction = direction
 
@@ -1280,6 +1403,11 @@ class Button(KeypadComponent):
     self._lutron.send(Lutron.OP_EXECUTE, Keypad._CMD_TYPE, self._keypad.id,
                       self.component_number, Button._ACTION_RELEASE)
 
+  def double_click(self):
+    """Triggers a simulated button double_click to the Keypad."""
+    self._lutron.send(Lutron.OP_EXECUTE, Keypad._CMD_TYPE, self._keypad.id,
+                      self.component_number, Button._ACTION_DOUBLE_CLICK)
+
   def tap(self):
     """Triggers a simulated button tap to the Keypad."""
     self.press()
@@ -1291,7 +1419,8 @@ class Button(KeypadComponent):
                   self._keypad.name, self, action, params))
     ev_map = {
         Button._ACTION_PRESS: Button.Event.PRESSED,
-        Button._ACTION_RELEASE: Button.Event.RELEASED
+        Button._ACTION_RELEASE: Button.Event.RELEASED,
+        Button._ACTION_DOUBLE_CLICK: Button.Event.DOUBLE_CLICKED
     }
     if action not in ev_map:
       _LOGGER.debug("Unknown action %d for button %d in keypad %s" % (
@@ -1315,9 +1444,9 @@ class Led(KeypadComponent):
     """
     STATE_CHANGED = 1
 
-  def __init__(self, lutron, keypad, name, led_num, component_num):
+  def __init__(self, lutron, keypad, name, led_num, component_num, uuid):
     """Initializes the Keypad LED class."""
-    super(Led, self).__init__(lutron, keypad, name, led_num, component_num)
+    super(Led, self).__init__(lutron, keypad, name, led_num, component_num, uuid)
     self._state = False
     self._query_waiters = _RequestHelper()
 
@@ -1387,7 +1516,7 @@ class Keypad(LutronEntity):
 
   def __init__(self, lutron, name, keypad_type, location, integration_id, address=None):
     """Initializes the Keypad object."""
-    super(Keypad, self).__init__(lutron, name, address)
+    super(Keypad, self).__init__(lutron, name, uuid, address)
     self._buttons = []
     self._leds = []
     self._components = {}
@@ -1412,6 +1541,10 @@ class Keypad(LutronEntity):
   def id(self):
     """The integration id"""
     return self._integration_id
+
+  @property
+  def legacy_uuid(self):
+    return '%d-0' % self.id
 
   @property
   def name(self):
@@ -1460,17 +1593,17 @@ class Keypad(LutronEntity):
 class PowerSource(Enum):
   """Enum values representing power source, reported by queries to
   battery-powered devices."""
-  
+
   # Values from ?HELP,?DEVICE,22
   UNKNOWN = 0
   BATTERY = 1
   EXTERNAL = 2
 
-  
+
 class BatteryStatus(Enum):
   """Enum values representing battery state, reported by queries to
   battery-powered devices."""
-  
+
   # Values from ?HELP,?DEVICE,22 don't match the documentation, using what's in the doc.
   #?HELP says:
   # <0-NOT BATTERY POWERED, 1-DEVICE_BATTERY_STATUS_UNKNOWN, 2-DEVICE_BATTERY_STATUS_GOOD, 3-DEVICE_BATTERY_STATUS_LOW, 4-DEVICE_STATUS_MIA>5-DEVICE_STATUS_NOT_ACTIVATED>
@@ -1501,9 +1634,9 @@ class MotionSensor(LutronEntity):
     """
     STATUS_CHANGED = 1
 
-  def __init__(self, lutron, name, integration_id):
+  def __init__(self, lutron, name, integration_id, uuid):
     """Initializes the motion sensor object."""
-    super(MotionSensor, self).__init__(lutron, name)
+    super(MotionSensor, self).__init__(lutron, name, uuid)
     self._integration_id = integration_id
     self._battery = None
     self._power = None
@@ -1515,6 +1648,10 @@ class MotionSensor(LutronEntity):
   def id(self):
     """The integration id"""
     return self._integration_id
+
+  @property
+  def legacy_uuid(self):
+    return str(self.id)
 
   def __str__(self):
     """Returns a pretty-printed string for this object."""
@@ -1595,18 +1732,33 @@ class OccupancyGroup(LutronEntity):
     """
     OCCUPANCY = 1
 
-  def __init__(self, lutron, area):
-    super(OccupancyGroup, self).__init__(lutron, 'Occ {}'.format(area.name))
+  def __init__(self, lutron, group_number, uuid):
+    super(OccupancyGroup, self).__init__(lutron, None, uuid)
+    self._area = None
+    self._group_number = group_number
+    self._integration_id = None
+    self._state = None
+    self._query_waiters = _RequestHelper()
+
+  def _bind_area(self, area):
     self._area = area
     self._integration_id = area.id
-    self._state = None
-    self._lutron.register_id(OccupancyGroup._CMD_TYPE, self)
-    self._query_waiters = _RequestHelper()
+    if self._integration_id != 0:
+      self._lutron.register_id(OccupancyGroup._CMD_TYPE, self)
 
   @property
   def id(self):
-    """The integration id"""
+    """The integration id, which is the area's integration_id"""
     return self._integration_id
+
+  @property
+  def legacy_uuid(self):
+    return '%s-%s' % (self._area.id, self._group_number)
+
+  @property
+  def group_number(self):
+    """The OccupancyGroupNumber"""
+    return self._group_number
 
   @property
   def name(self):
@@ -1654,15 +1806,16 @@ class OccupancyGroup(LutronEntity):
 
 class Area(object):
   """An area (i.e. a room) that contains devices/outputs/etc."""
-  def __init__(self, lutron, name, integration_id, occupancy_group_id):
+  def __init__(self, lutron, name, integration_id, occupancy_group):
     self._lutron = lutron
     self._name = name
     self._integration_id = integration_id
-    self._occupancy_group_id = occupancy_group_id
-    self._occupancy_group = None
+    self._occupancy_group = occupancy_group
     self._outputs = []
     self._keypads = []
     self._sensors = []
+    if occupancy_group:
+      occupancy_group._bind_area(self)
 
   def add_output(self, output):
     """Adds an output object that's part of this area, only used during
@@ -1678,8 +1831,6 @@ class Area(object):
     """Adds a motion sensor object that's part of this area, only used during
     initial parsing."""
     self._sensors.append(sensor)
-    if not self._occupancy_group:
-      self._occupancy_group = OccupancyGroup(self._lutron, self)
 
   def __str__(self):
     """Returns a pretty-printed string for this object."""
