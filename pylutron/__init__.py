@@ -123,7 +123,38 @@ class Processor(object):
       """ Called after a successful connection to setup any additional configuration. """
       pass
 
-class QSProcessor(Processor):
+class LIPProcessor(Processor):
+  """ Base class for Lutron Integration Protocol processors (QS, RA2).
+
+  LIP (Lutron Integration Protocol) is the common protocol used by RadioRA 2,
+  HomeWorks QS, and other newer Lutron systems. This class encapsulates the
+  shared logic for these systems, including database parsing and initial
+  monitoring setup.
+  """
+
+  def parser(self, lutron, xml_db_str):
+      """ Returns a Parser object to parse the database for this processor.
+
+      Both QS and RA2 use the same XML database format.
+      """
+      return QSXmlDbParser(lutron, xml_db_str)
+
+  def initialize(self, connection):
+     """ Turn on feedback.
+
+     Enables monitoring for various system events such as zone status,
+     area status, and other state changes required for the integration
+     to stay in sync with the processor.
+     """
+     connection._send_locked("#MONITORING,12,2")
+     connection._send_locked("#MONITORING,255,2")
+     connection._send_locked("#MONITORING,3,1")
+     connection._send_locked("#MONITORING,4,1")
+     connection._send_locked("#MONITORING,5,1")
+     connection._send_locked("#MONITORING,6,1")
+     connection._send_locked("#MONITORING,8,1")
+
+class QSProcessor(LIPProcessor):
   """ Processor for QS systems """
   Processor.QS = "QS"
 
@@ -133,22 +164,8 @@ class QSProcessor(Processor):
 
     self._prompt = b'QNET> '                     # prompt to look for when logged in
 
-  def parser(self, lutron, xml_db_str):
-      """ Parse QS/RA2 database. """
-      return QSXmlDbParser(lutron, xml_db_str)
 
-  def initialize(self):
-     """ Turn on feedback """
-     connection._send_locked("#MONITORING,12,2")
-     connection._send_locked("#MONITORING,255,2")
-     connection._send_locked("#MONITORING,3,1")
-     connection._send_locked("#MONITORING,4,1")
-     connection._send_locked("#MONITORING,5,1")
-     connection._send_locked("#MONITORING,6,1")
-     connection._send_locked("#MONITORING,8,1")
-
-
-class RA2Processor(QSProcessor):
+class RA2Processor(LIPProcessor):
   """ Processor for RA2 systems """
   Processor.RA2 = "RA2"
 
@@ -812,8 +829,6 @@ class QSXmlDbParser(LutronXmlDbParser):
                         integration_id=int(sensor_xml.get('IntegrationID')),
                         uuid=sensor_xml.get('UUID'))
 
-<<<<<<< HEAD
-=======
   def _parse_occupancy_group(self, group_xml):
     """Parses an Occupancy Group object.
 
@@ -824,7 +839,6 @@ class QSXmlDbParser(LutronXmlDbParser):
                           group_number=group_xml.get('OccupancyGroupNumber'),
                           uuid=group_xml.get('UUID'))
 
->>>>>>> master
 class Lutron(object):
   """Main Lutron Controller class.
 
